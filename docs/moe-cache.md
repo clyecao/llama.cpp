@@ -13,6 +13,36 @@ With the CUDA backend and host experts that are loaded into pinned memory (`-lm 
 
 The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU computes a share `F` of the misses while the device computes the hits and uploads the other misses into the cache. This is faster when the CPU reads the host experts faster than the device can upload them, for example with fast RAM, a PCIe 4 link or experts that are not in pinned memory. The host experts are pinned with `-lm none`, `-lm mlock` and `-lm dio`, unless `--no-host`. With the default `-lm auto` they are mmap'd, and with CUDA on Windows the cache pins the experts it caches in place, without a second copy, up to half of the RAM minus 4 GiB (divided among the GPUs in use). `-lm mmap`, `--no-host` or `GGML_CUDA_REGISTER_HOST=0` keeps them pageable. The device uploads pinned experts at the full speed of the link, so the CPU share often does not help then. Until the cache is full every miss is uploaded, so the cache fills as fast as without the CPU share. The best share depends on the machine, the model and the cache size.
 
+## Experimental next-layer prefetch
+
+Set `LLAMA_MOE_CACHE_PREFETCH=1` to try predictive copies on a single CUDA GPU.
+For example, run the following from the repository root with a compatible model.
+
+```bash
+LLAMA_MOE_CACHE_PREFETCH=1 build/bin/llama-server -m model.gguf -ngl all \
+    --load-mode none --n-cpu-moe 16 --moe-cache-mib 2048 -lv 4
+```
+
+This experiment targets layers that select eight of at most 256 experts per token.
+It needs adjacent layers in the same cache group, pinned host weights, zero CPU
+share and a partially resident cache with room for a staging slot. Eligible groups
+use host lookup. Other groups retain the normal cache path. Borrowed banks never
+hold speculative copies.
+
+For each adjacent pair the predictor remembers the last 128 observed token routes.
+For batches of up to eight tokens it scores each match with two points per common
+expert and one more per identical rank. At 18 or more points out of 24 it can
+stage one missing expert for the next layer on a separate CUDA stream. A staging
+slot comes out of the cache budget. The router and normal eviction policy still
+select all actual experts and destination slots. An unused prediction consumes
+transfer bandwidth but cannot evict another expert.
+
+At shutdown the `llama_moe_cache: prefetch:` line reports copies issued and
+used. Add the staged bytes to the ordinary upload totals to measure host traffic.
+The avoided demand uploads are already excluded from those ordinary totals.
+Compare against both the normal cache and `LLAMA_MOE_CACHE_IN_GRAPH=0` without
+prefetch to isolate the cost of host lookup.
+
 ## Models larger than the RAM
 
 When the model does not fit in RAM, the experts that are not in the page cache are read from the disk when they are uploaded. Through mmap, these reads are page faults: the upload takes them one at a time, far below the speed of the disk, and faults from more threads wait on the page cache lock of the model file.
