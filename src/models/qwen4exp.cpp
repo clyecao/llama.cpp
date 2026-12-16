@@ -561,16 +561,22 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 il);
         cur = ffn_mix.cur;
 
+        ggml_tensor * ffn_shexp = nullptr;
         if (moe_cache && moe_cache->wants_hidden_router(il)) {
-            // Estimate the next router input from the current post-attention
-            // residual. This side branch never feeds the model's actual FFN.
+            // Fold the GPU-resident shared expert into a speculative residual
+            // before estimating the next router, then reuse ffn_shexp in the real FFN.
+            ggml_tensor * pred_res_hc = res_hc;
+            if (model.layers[il].ffn_up_shexp != nullptr) {
+                ffn_shexp = build_layer_shexp(cur, il);
+                pred_res_hc = build_hc_combine(pred_res_hc, ffn_shexp, ffn_mix.inject, il);
+            }
             const auto & next = model.layers[il + 1];
-            const auto mix = build_hc_mix(res_hc, next.hc_ffn_norm, next.hc_ffn_down, next.hc_ffn_up,
+            const auto mix = build_hc_mix(pred_res_hc, next.hc_ffn_norm, next.hc_ffn_down, next.hc_ffn_up,
                     next.hc_ffn_inject, next.hc_ffn_down_inject, il + 1);
             moe_cache->set_hidden_router(*this, il, build_lora_mm(next.ffn_gate_inp, mix.cur));
         }
 
-        cur = build_layer_ffn(cur, il);
+        cur = build_layer_ffn(cur, il, ffn_shexp);
         cb(cur, "ffn_out", il);
 
         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
@@ -1512,7 +1518,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     return cur;
 }
 
-ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+ggml_tensor * llama_model_qwen4exp::graph::build_layer_shexp(ggml_tensor * cur, const int il) {
+    ggml_tensor * ffn_shexp =
+        build_ffn(cur,
+            model.layers[il].ffn_up_shexp, NULL,
+            model.layers[il].ffn_gate_shexp, NULL,
+            model.layers[il].ffn_down_shexp, NULL,
+            NULL,
+            LLM_FFN_SILU, LLM_FFN_PAR, il);
+    cb(ffn_shexp, "ffn_shexp", il);
+
+    // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
+    ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+    cb(shared_gate, "shared_expert_gate", il);
+
+    shared_gate = ggml_sigmoid(ctx0, shared_gate);
+    cb(shared_gate, "shared_expert_gate_sigmoid", il);
+
+    ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+    cb(ffn_shexp, "ffn_shexp_gated", il);
+
+    return ffn_shexp;
+}
+
+ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * ffn_shexp) {
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
             model.layers[il].ffn_up,   NULL,
@@ -1540,24 +1569,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
-            build_ffn(cur,
-                model.layers[il].ffn_up_shexp, NULL,
-                model.layers[il].ffn_gate_shexp, NULL,
-                model.layers[il].ffn_down_shexp, NULL,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
-
-        // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
-        cb(shared_gate, "shared_expert_gate", il);
-
-        shared_gate = ggml_sigmoid(ctx0, shared_gate);
-        cb(shared_gate, "shared_expert_gate_sigmoid", il);
-
-        ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
-        cb(ffn_shexp, "ffn_shexp_gated", il);
+        if (ffn_shexp == nullptr) {
+            ffn_shexp = build_layer_shexp(cur, il);
+        }
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);

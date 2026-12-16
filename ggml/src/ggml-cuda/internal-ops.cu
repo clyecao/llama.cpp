@@ -64,8 +64,9 @@ static_assert(CUDA_CACHE_FILL_STREAMS + 1 == sizeof(ggml_cuda_internal_async::st
 
 // One warp per token. Pack three planes for a single host read: actual IDs,
 // predicted IDs and their F32 margins over rank nine. Never change the real IDs.
+// score_mode: 0 = raw logit margin, 1 = softmax probability margin.
 static __global__ void cache_candidates(const int32_t * ids, const float * logits, int32_t * out,
-        int n_experts, float min_margin) {
+        int n_experts, float min_margin, int score_mode) {
     const int lane = threadIdx.x;
     const int base = 8*blockIdx.x;
     const int n = 8*gridDim.x;
@@ -76,13 +77,40 @@ static __global__ void cache_candidates(const int32_t * ids, const float * logit
 
     float row[8];
     bool valid = true;
+    float row_max = -INFINITY;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int e = 8*lane + j;
-        row[j] = e < n_experts ? logits[e] : -INFINITY;
-        valid = valid && (e >= n_experts || isfinite(row[j]));
+        const float v = e < n_experts ? logits[e] : -INFINITY;
+        row[j] = v;
+        valid = valid && (e >= n_experts || isfinite(v));
+        if (e < n_experts) {
+            row_max = fmaxf(row_max, v);
+        }
     }
     valid = __all_sync(0xffffffff, valid);
+
+    float inv_sum_exp = 1.0f;
+    if (valid && score_mode == 1) {
+#pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffff, row_max, delta));
+        }
+        float sum_exp = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int e = 8*lane + j;
+            if (e < n_experts) {
+                sum_exp += expf(row[j] - row_max);
+            }
+        }
+#pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            sum_exp += __shfl_xor_sync(0xffffffff, sum_exp, delta);
+        }
+        inv_sum_exp = sum_exp > 0.0f ? (1.0f / sum_exp) : 0.0f;
+    }
+
     float selected = 0.0f;
     int expert = -1;
     float best = 0.0f;
@@ -114,7 +142,9 @@ static __global__ void cache_candidates(const int32_t * ids, const float * logit
         }
     }
     if (lane < 8) {
-        const float margin = selected - best;
+        const float margin = score_mode == 1
+            ? (expf(selected - row_max) - expf(best - row_max)) * inv_sum_exp
+            : selected - best;
         const bool take = valid && isfinite(margin) && margin >= min_margin;
         out[n   + base + lane] = take ? expert : -1;
         out[2*n + base + lane] = take ? __float_as_int(margin) : 0;
@@ -124,11 +154,13 @@ static __global__ void cache_candidates(const int32_t * ids, const float * logit
 static bool ggml_cuda_internal_cache_candidates_supported(const ggml_tensor * op) {
     const ggml_tensor * ids = op->src[0];
     const ggml_tensor * logits = op->src[1];
+    const int score_mode = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
     return ids && logits && ids->type == GGML_TYPE_I32 && logits->type == GGML_TYPE_F32 &&
         op->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ggml_is_contiguous(logits) && ggml_is_contiguous(op) &&
         ggml_is_matrix(ids) && ggml_is_matrix(logits) && ggml_is_matrix(op) &&
         ids->ne[0] == 8 && ids->ne[1] > 0 && ids->ne[1] <= 8 && logits->ne[1] == ids->ne[1] &&
-        logits->ne[0] > 8 && logits->ne[0] <= 256 && op->ne[0] == ggml_nelements(ids) && op->ne[1] == 3;
+        logits->ne[0] > 8 && logits->ne[0] <= 256 && op->ne[0] == ggml_nelements(ids) && op->ne[1] == 3 &&
+        (score_mode == 0 || score_mode == 1);
 }
 
 static void ggml_cuda_internal_cache_candidates(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -136,8 +168,10 @@ static void ggml_cuda_internal_cache_candidates(ggml_backend_cuda_context & ctx,
     const ggml_tensor * logits = dst->src[1];
     float min_margin;
     memcpy(&min_margin, &dst->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(min_margin));
+    const int score_mode = dst->op_params[GGML_INTERNAL_OP_PARAMS + 1];
     cache_candidates<<<ids->ne[1], 32, 0, ctx.stream()>>>(
-        (const int32_t *) ids->data, (const float *) logits->data, (int32_t *) dst->data, logits->ne[0], min_margin);
+        (const int32_t *) ids->data, (const float *) logits->data, (int32_t *) dst->data,
+        logits->ne[0], min_margin, score_mode);
 }
 
 struct cache_state {

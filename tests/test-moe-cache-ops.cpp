@@ -823,11 +823,12 @@ static test_case borrow_case() {
     } };
 }
 
-static test_case candidate_case(int ne, int nt) {
-    const std::string name = "candidates: experts=" + std::to_string(ne) + ", tokens=" + std::to_string(nt);
+static test_case candidate_case(int ne, int nt, int score_mode = 0) {
+    const std::string name = "candidates: experts=" + std::to_string(ne) + ", tokens=" + std::to_string(nt) +
+        (score_mode ? ", softmax" : "");
     return { name, [=](ggml_backend_t backend, ggml_backend_dev_t, std::string & err) {
         const int n = 8*nt;
-        const float threshold = 0.35f;
+        const float threshold = score_mode ? 0.01f : 0.35f;
         auto ctx = make_context(3);
         ggml_cgraph * gf = ggml_new_graph(ctx.get());
         ggml_tensor * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 8, nt);
@@ -836,6 +837,7 @@ static test_case candidate_case(int ne, int nt) {
         ggml_tensor * packed = ggml_custom_4d(ctx.get(), GGML_TYPE_I32, n, 3, 1, 1, args, 2, nullptr, 1,
                 const_cast<char *>("ggml_internal_cache_candidates"));
         memcpy(&packed->op_params[GGML_INTERNAL_OP_PARAMS], &threshold, sizeof(threshold));
+        packed->op_params[GGML_INTERNAL_OP_PARAMS + 1] = score_mode;
         ggml_build_forward_expand(gf, packed);
         if (!supported(backend, gf)) {
             return TEST_NOT_SUPPORTED;
@@ -855,9 +857,9 @@ static test_case candidate_case(int ne, int nt) {
             for (int t = 0; t < nt; ++t) {
                 float * row = scores.data() + t*ne;
                 for (int e = 0; e < ne; ++e) {
-                    row[e] = (int(rng() % 512) - 256)*0.125f;
+                    row[e] = (int(rng() % 512) - 256)*0.03125f;
                 }
-                if (run == 1) {
+                if (run == 1 && score_mode == 0) {
                     std::fill_n(row, ne, 0.0f);
                     row[0] = row[ne - 1] = threshold;
                     row[1] = threshold - 0.01f;
@@ -869,8 +871,17 @@ static test_case candidate_case(int ne, int nt) {
                 std::vector<int> order(ne);
                 std::iota(order.begin(), order.end(), 0);
                 std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return row[a] > row[b]; });
+                double sum_exp = 0.0;
+                const float rmax = row[order[0]];
+                if (score_mode == 1) {
+                    for (int e = 0; e < ne; ++e) {
+                        sum_exp += std::exp((double) (row[e] - rmax));
+                    }
+                }
                 for (int k = 0; k < 8; ++k) {
-                    const float margin = row[order[k]] - row[order[8]];
+                    const float margin = score_mode == 1
+                        ? (float) ((std::exp((double) (row[order[k]] - rmax)) - std::exp((double) (row[order[8]] - rmax))) / sum_exp)
+                        : row[order[k]] - row[order[8]];
                     if (margin >= threshold) {
                         ref[n + 8*t + k] = order[k];
                         memcpy(&ref[2*n + 8*t + k], &margin, sizeof(margin));
@@ -880,8 +891,28 @@ static test_case candidate_case(int ne, int nt) {
             set_tensor(ids, actual);
             set_tensor(logits, scores);
             GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
-            if (!check(err, "packed candidate planes", packed, ref)) {
-                return TEST_FAIL;
+            if (score_mode == 0) {
+                if (!check(err, "packed candidate planes", packed, ref)) {
+                    return TEST_FAIL;
+                }
+            } else {
+                std::vector<int32_t> got(3*n);
+                ggml_backend_tensor_get(packed, got.data(), 0, ggml_nbytes(packed));
+                for (int i = 0; i < 2*n; ++i) {
+                    if (got[i] != ref[i]) {
+                        err = "packed softmax candidate index " + std::to_string(i) + " differs";
+                        return TEST_FAIL;
+                    }
+                }
+                for (int i = 0; i < n; ++i) {
+                    float gm, rm;
+                    memcpy(&gm, &got[2*n + i], sizeof(gm));
+                    memcpy(&rm, &ref[2*n + i], sizeof(rm));
+                    if (std::fabs(gm - rm) > 1e-6f) {
+                        err = "packed softmax margin " + std::to_string(i) + " differs";
+                        return TEST_FAIL;
+                    }
+                }
             }
         }
         return TEST_OK;
@@ -903,6 +934,8 @@ int main(void) {
         candidate_case(9, 1),
         candidate_case(127, 3),
         candidate_case(256, 8),
+        candidate_case(9, 1, 1),
+        candidate_case(256, 4, 1),
         fill_case(GGML_TYPE_F32,  { 10, 3, 12 }, 2, 20, 8),
         fill_case(GGML_TYPE_F32,  { 7, 10, 1 },  1, 5,  4),
         fill_case(GGML_TYPE_F32,  { 3, 5, 9 },   2, 16, 9),

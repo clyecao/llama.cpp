@@ -3249,9 +3249,14 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                             int   il);
 
-        ggml_tensor * build_layer_ffn(
+        ggml_tensor * build_layer_shexp(
                     ggml_tensor * cur,
                             int   il);
+
+        ggml_tensor * build_layer_ffn(
+                    ggml_tensor * cur,
+                            int   il,
+                    ggml_tensor * ffn_shexp = nullptr);
 
         ggml_tensor * build_norm_gated(
                     ggml_tensor * input,

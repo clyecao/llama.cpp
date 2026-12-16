@@ -124,5 +124,26 @@ int main() {
     CHECK(gpu(4).count == 3 && gpu(4).index(255) == 0 && gpu(4).index(63) == 2);
     slots.fill(0);
     CHECK(gpu(4).count == 0);
+
+    // Adaptive threshold decreases on hits, increases on misses, and clamps to bounds.
+    llama_moe_predictor::adaptive_threshold at;
+    const float init_v = at.value;
+    at.update(true);
+    CHECK(at.value < init_v);
+    at.update(false);
+    CHECK(at.value > init_v);
+    for (int i = 0; i < 200; ++i) {
+        at.update(true);
+    }
+    CHECK(at.value == at.min_val);
+    for (int i = 0; i < 200; ++i) {
+        at.update(false);
+    }
+    CHECK(at.value == at.max_val);
+
+    // Custom threshold passed to from_gpu filters according to the adaptive value.
+    slots.fill(capacity);
+    CHECK(llama_moe_predictor::from_gpu(packed.data(), 16, slots.data(), 256, capacity, 4, 0.8f).count == 2);
+    CHECK(llama_moe_predictor::from_gpu(packed.data(), 16, slots.data(), 256, capacity, 4, 0.30f).count == 4);
     return 0;
 }

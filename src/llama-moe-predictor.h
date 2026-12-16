@@ -20,6 +20,27 @@ public:
     static constexpr float min_margin = 0.35f; // Qwen4 router logits, before softmax
     static constexpr int max_prefetch = 4;
 
+    // Online per-layer Robbins-Monro controller for GPU softmax probability margins.
+    // Equilibrium satisfies E[delta] = p * (-step*(1-target)) + (1-p) * (step*target) = 0 => p = target.
+    struct adaptive_threshold {
+        static constexpr float default_target_prec = 0.70f;
+        static constexpr float default_init        = 0.0014f;
+        static constexpr float default_step        = 0.0004f;
+        static constexpr float default_min         = 0.00015f;
+        static constexpr float default_max         = 0.0080f;
+
+        float value       = default_init;
+        float target_prec = default_target_prec;
+        float step        = default_step;
+        float min_val     = default_min;
+        float max_val     = default_max;
+
+        void update(bool hit) {
+            value += hit ? -step * (1.0f - target_prec) : step * target_prec;
+            value = std::clamp(value, min_val, max_val);
+        }
+    };
+
     struct candidates {
         int count = 0;
         std::array<int32_t, max_prefetch> experts = {};
@@ -62,7 +83,7 @@ public:
     // The GPU filters the top eight. Only the host knows which slots were
     // evicted by the just-completed lookup, so apply the residency mask here.
     static candidates from_gpu(const int32_t * packed, int n_ids, const int32_t * slots,
-            int n_experts, int n_slots, int limit) {
+            int n_experts, int n_slots, int limit, float threshold = min_margin) {
         candidates result;
         if (n_ids <= 0 || n_ids > width*max_tokens || n_ids % width != 0 || n_experts <= width || n_experts > max_experts) {
             return result;
@@ -74,7 +95,7 @@ public:
             }
             float margin;
             std::memcpy(&margin, packed + 2*n_ids + i, sizeof(margin));
-            if (std::isfinite(margin) && margin >= min_margin) {
+            if (std::isfinite(margin) && margin >= threshold) {
                 result.add(expert, margin, limit);
             }
         }
