@@ -62,6 +62,84 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 
 static_assert(CUDA_CACHE_FILL_STREAMS + 1 == sizeof(ggml_cuda_internal_async::streams)/sizeof(cudaStream_t), "wrong number of side streams");
 
+// One warp per token. Pack three planes for a single host read: actual IDs,
+// predicted IDs and their F32 margins over rank nine. Never change the real IDs.
+static __global__ void cache_candidates(const int32_t * ids, const float * logits, int32_t * out,
+        int n_experts, float min_margin) {
+    const int lane = threadIdx.x;
+    const int base = 8*blockIdx.x;
+    const int n = 8*gridDim.x;
+    logits += blockIdx.x*n_experts;
+    if (lane < 8) {
+        out[base + lane] = ids[base + lane];
+    }
+
+    float row[8];
+    bool valid = true;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int e = 8*lane + j;
+        row[j] = e < n_experts ? logits[e] : -INFINITY;
+        valid = valid && (e >= n_experts || isfinite(row[j]));
+    }
+    valid = __all_sync(0xffffffff, valid);
+    float selected = 0.0f;
+    int expert = -1;
+    float best = 0.0f;
+    for (int k = 0; k <= 8 && valid; ++k) {
+        best = -INFINITY;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            best = fmaxf(best, row[j]);
+        }
+        const float local = best;
+#pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            best = fmaxf(best, __shfl_xor_sync(0xffffffff, best, delta));
+        }
+        // Break ties by the lowest expert index, including within a lane.
+        const int owner = __ffs(__ballot_sync(0xffffffff, local == best)) - 1;
+        int winner = -1;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (lane == owner && winner < 0 && row[j] == best) {
+                winner = 8*lane + j;
+                row[j] = -INFINITY;
+            }
+        }
+        winner = __shfl_sync(0xffffffff, winner, owner);
+        if (lane == k) {
+            expert = winner;
+            selected = best;
+        }
+    }
+    if (lane < 8) {
+        const float margin = selected - best;
+        const bool take = valid && isfinite(margin) && margin >= min_margin;
+        out[n   + base + lane] = take ? expert : -1;
+        out[2*n + base + lane] = take ? __float_as_int(margin) : 0;
+    }
+}
+
+static bool ggml_cuda_internal_cache_candidates_supported(const ggml_tensor * op) {
+    const ggml_tensor * ids = op->src[0];
+    const ggml_tensor * logits = op->src[1];
+    return ids && logits && ids->type == GGML_TYPE_I32 && logits->type == GGML_TYPE_F32 &&
+        op->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ggml_is_contiguous(logits) && ggml_is_contiguous(op) &&
+        ggml_is_matrix(ids) && ggml_is_matrix(logits) && ggml_is_matrix(op) &&
+        ids->ne[0] == 8 && ids->ne[1] > 0 && ids->ne[1] <= 8 && logits->ne[1] == ids->ne[1] &&
+        logits->ne[0] > 8 && logits->ne[0] <= 256 && op->ne[0] == ggml_nelements(ids) && op->ne[1] == 3;
+}
+
+static void ggml_cuda_internal_cache_candidates(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * ids = dst->src[0];
+    const ggml_tensor * logits = dst->src[1];
+    float min_margin;
+    memcpy(&min_margin, &dst->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(min_margin));
+    cache_candidates<<<ids->ne[1], 32, 0, ctx.stream()>>>(
+        (const int32_t *) ids->data, (const float *) logits->data, (int32_t *) dst->data, logits->ne[0], min_margin);
+}
+
 struct cache_state {
     int32_t     * map;      // [n_expert, n_layer], NULL for book
     int32_t     * key_of;   // [n_slots]
@@ -666,6 +744,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+    { "ggml_internal_cache_candidates", ggml_cuda_internal_cache_candidates_supported, ggml_cuda_internal_cache_candidates },
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 // A prediction is a hint for a copy, never a routing decision.
@@ -17,6 +18,68 @@ public:
     static constexpr int min_score = 18;
 
     static constexpr float min_margin = 0.35f; // Qwen4 router logits, before softmax
+    static constexpr int max_prefetch = 4;
+
+    struct candidates {
+        int count = 0;
+        std::array<int32_t, max_prefetch> experts = {};
+        std::array<float, max_prefetch> margins = {};
+
+        int index(int32_t expert) const {
+            for (int i = 0; i < count; ++i) {
+                if (experts[i] == expert) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        // Keep one copy of each expert, using its strongest token as evidence.
+        void add(int32_t expert, float margin, int limit) {
+            if (expert < 0 || limit < 1 || limit > max_prefetch) {
+                return;
+            }
+            int pos = index(expert);
+            if (pos < 0) {
+                if (count == limit && margin <= margins[count - 1]) {
+                    return;
+                }
+                count = std::min(count + 1, limit);
+                pos = count - 1;
+            } else if (margin <= margins[pos]) {
+                return;
+            }
+            while (pos > 0 && margins[pos - 1] < margin) {
+                margins[pos] = margins[pos - 1];
+                experts[pos] = experts[pos - 1];
+                --pos;
+            }
+            margins[pos] = margin;
+            experts[pos] = expert;
+        }
+    };
+
+    // The GPU filters the top eight. Only the host knows which slots were
+    // evicted by the just-completed lookup, so apply the residency mask here.
+    static candidates from_gpu(const int32_t * packed, int n_ids, const int32_t * slots,
+            int n_experts, int n_slots, int limit) {
+        candidates result;
+        if (n_ids <= 0 || n_ids > width*max_tokens || n_ids % width != 0 || n_experts <= width || n_experts > max_experts) {
+            return result;
+        }
+        for (int i = 0; i < n_ids; ++i) {
+            const int32_t expert = packed[n_ids + i];
+            if (expert < 0 || expert >= n_experts || slots[expert] < n_slots) {
+                continue;
+            }
+            float margin;
+            std::memcpy(&margin, packed + 2*n_ids + i, sizeof(margin));
+            if (std::isfinite(margin) && margin >= min_margin) {
+                result.add(expert, margin, limit);
+            }
+        }
+        return result;
+    }
 
     // Select one nonresident expert across the microbatch. Compare against
     // the first excluded logit, so that token-specific offsets cancel out.

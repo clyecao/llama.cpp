@@ -15,12 +15,13 @@ The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU compute
 
 ## Experimental next-layer prefetch
 
-On a single CUDA GPU, set `LLAMA_MOE_CACHE_PREFETCH=1` for route history or
-`LLAMA_MOE_CACHE_PREFETCH=hidden` for early routing on Qwen4Exp. For example,
-run the following from the repository root with a compatible Qwen4Exp model.
+On a single CUDA GPU, set `LLAMA_MOE_CACHE_PREFETCH` to `1` for route history,
+`hidden` for early routing on Qwen4Exp, or `hidden-gpu` for GPU candidate
+selection. Run the following from the repository root with a Qwen4Exp model.
 
 ```bash
-LLAMA_MOE_CACHE_PREFETCH=hidden build/bin/llama-server -m model.gguf -ngl all \
+LLAMA_MOE_CACHE_PREFETCH=hidden-gpu LLAMA_MOE_CACHE_PREFETCH_MAX=2 \
+    build/bin/llama-server -m model.gguf -ngl all \
     --load-mode none --n-cpu-moe 16 --moe-cache-mib 2048 -lv 4
 ```
 
@@ -30,8 +31,9 @@ share and a partially resident cache with room for a staging slot. Eligible grou
 use host lookup. Other groups retain the normal cache path. Borrowed banks never
 hold speculative copies.
 
-For microbatches of up to eight tokens, either predictor can stage one missing
-expert per eligible layer pair on a separate CUDA stream.
+For microbatches of up to eight tokens, predictors stage missing experts on a
+separate CUDA stream. History and basic hidden-state prediction stage at most
+one expert per eligible layer pair.
 
 - **History** keeps the last 128 observed token routes per pair. It awards two
   points per common expert and one more per identical rank. The minimum score
@@ -43,14 +45,32 @@ expert per eligible layer pair on a separate CUDA stream.
   must reach 0.35. These settings were calibrated on Qwen4-35B-A3B UD-IQ4_XS.
   The scores are read back alongside the real expert IDs. Training and graphs
   with an evaluation callback skip the extra router.
+- **GPU candidate selection** uses the same early router. Each CUDA warp ranks
+  one token's scores, discards margins below 0.35 and packs the eight candidates
+  and margins with the real router IDs. For 256 experts this reduces the
+  readback from 1,056 to 96 bytes per token per eligible pair. The host checks
+  the updated slot map, merges duplicate experts by maximum margin and stages
+  the strongest remaining candidates. Set `LLAMA_MOE_CACHE_PREFETCH_MAX` to
+  1–4 (default 2). Use 1 to compare with CPU candidate selection.
 
-The staging slot comes out of the cache budget. The real router and normal
+Staging slots come out of the cache budget. Small caches reserve fewer slots
+to keep room for at least one token. The real router and normal
 eviction policy still select all experts and destination slots. An unused
 prediction consumes bandwidth but cannot evict another expert.
+
+In `hidden-gpu` mode, promotions from staging to real slots run on the copy
+stream alongside demand uploads to other slots on the compute stream. Where
+backend events are available, the compute stream waits once for the layer's
+promotions. The next speculative uploads follow the event, so this wait does
+not include them. Without events each bank uses the usual cross-stream copy.
 
 At shutdown the `llama_moe_cache: prefetch:` line reports copies issued and
 used. Divide used by issued for prefetch precision. For hidden mode, the
 `hidden router lookups` counter also includes evaluations that skipped a copy.
+Check that `GPU candidate lookups` equals this count when using `hidden-gpu`.
+An unsupported candidate op falls back to reading logits for single-expert
+selection. `multi-expert prefetches` counts layer pairs that staged more than
+one expert, and `grouped waits` counts joins after successful promotions.
 Add the staged bytes to the ordinary upload totals to measure host traffic.
 The avoided demand uploads are already excluded from those ordinary totals.
 Compare against both the normal cache and `LLAMA_MOE_CACHE_IN_GRAPH=0` without

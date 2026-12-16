@@ -93,5 +93,36 @@ int main() {
     CHECK(hidden(large, 256) == 255);
     large.resize(9*256);
     CHECK(hidden(large, 256) == -1);
+
+    // The first plane contains real router IDs. Ignore them during prediction.
+    std::array<int32_t, 3*16> packed = {};
+    auto put = [&](int i, int32_t e, float margin) {
+        packed[16 + i] = e;
+        std::memcpy(&packed[32 + i], &margin, sizeof(margin));
+    };
+    put(0, 42, 1.0f);
+    put(1, 99, 0.5f);
+    put(2, 67, 0.39f);
+    put(3, 63, 0.37f);
+    put(4, 256, 5.0f);
+    put(5, -1, 6.0f);
+    put(6, 72, std::numeric_limits<float>::infinity());
+    put(7, 78, 0.34f);
+    put(8, 99, 2.0f);
+    put(9, 42, 0.75f);
+    put(10, 255, 0.4f);
+    auto gpu = [&](int limit) {
+        return llama_moe_predictor::from_gpu(packed.data(), 16, slots.data(), 256, capacity, limit);
+    };
+    CHECK(gpu(0).count == 0 && gpu(5).count == 0);
+    CHECK(llama_moe_predictor::from_gpu(packed.data(), 15, slots.data(), 256, capacity, 2).count == 0);
+    CHECK(gpu(1).count == 1 && gpu(1).index(99) == 0);
+    CHECK(gpu(2).count == 2 && gpu(2).index(42) == 1);
+    CHECK(gpu(4).count == 4 && gpu(4).index(255) == 2 && gpu(4).index(67) == 3);
+    slots[99] = 0;
+    slots[42] = 1;
+    CHECK(gpu(4).count == 3 && gpu(4).index(255) == 0 && gpu(4).index(63) == 2);
+    slots.fill(0);
+    CHECK(gpu(4).count == 0);
     return 0;
 }

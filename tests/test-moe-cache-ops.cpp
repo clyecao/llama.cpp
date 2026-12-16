@@ -17,6 +17,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -821,6 +823,71 @@ static test_case borrow_case() {
     } };
 }
 
+static test_case candidate_case(int ne, int nt) {
+    const std::string name = "candidates: experts=" + std::to_string(ne) + ", tokens=" + std::to_string(nt);
+    return { name, [=](ggml_backend_t backend, ggml_backend_dev_t, std::string & err) {
+        const int n = 8*nt;
+        const float threshold = 0.35f;
+        auto ctx = make_context(3);
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 8, nt);
+        ggml_tensor * logits = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, ne, nt);
+        ggml_tensor * args[] = { ids, logits };
+        ggml_tensor * packed = ggml_custom_4d(ctx.get(), GGML_TYPE_I32, n, 3, 1, 1, args, 2, nullptr, 1,
+                const_cast<char *>("ggml_internal_cache_candidates"));
+        memcpy(&packed->op_params[GGML_INTERNAL_OP_PARAMS], &threshold, sizeof(threshold));
+        ggml_build_forward_expand(gf, packed);
+        if (!supported(backend, gf)) {
+            return TEST_NOT_SUPPORTED;
+        }
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+        GGML_ASSERT(buf);
+        std::mt19937 rng(123);
+        std::vector<int32_t> actual(n);
+        std::vector<float> scores(ne*nt);
+        for (int run = 0; run < 4; ++run) {
+            for (auto & e : actual) {
+                e = rng() % ne;
+            }
+            std::vector<int32_t> ref(3*n, 0);
+            std::copy(actual.begin(), actual.end(), ref.begin());
+            std::fill_n(ref.begin() + n, n, -1);
+            for (int t = 0; t < nt; ++t) {
+                float * row = scores.data() + t*ne;
+                for (int e = 0; e < ne; ++e) {
+                    row[e] = (int(rng() % 512) - 256)*0.125f;
+                }
+                if (run == 1) {
+                    std::fill_n(row, ne, 0.0f);
+                    row[0] = row[ne - 1] = threshold;
+                    row[1] = threshold - 0.01f;
+                }
+                if (run == 2 && t == 0) {
+                    row[ne - 1] = std::numeric_limits<float>::quiet_NaN();
+                    continue;
+                }
+                std::vector<int> order(ne);
+                std::iota(order.begin(), order.end(), 0);
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return row[a] > row[b]; });
+                for (int k = 0; k < 8; ++k) {
+                    const float margin = row[order[k]] - row[order[8]];
+                    if (margin >= threshold) {
+                        ref[n + 8*t + k] = order[k];
+                        memcpy(&ref[2*n + 8*t + k], &margin, sizeof(margin));
+                    }
+                }
+            }
+            set_tensor(ids, actual);
+            set_tensor(logits, scores);
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+            if (!check(err, "packed candidate planes", packed, ref)) {
+                return TEST_FAIL;
+            }
+        }
+        return TEST_OK;
+    } };
+}
+
 int main(void) {
     ggml_backend_load_all();
     llama_backend_init();
@@ -833,6 +900,9 @@ int main(void) {
     }
 
     const std::vector<test_case> ops = {
+        candidate_case(9, 1),
+        candidate_case(127, 3),
+        candidate_case(256, 8),
         fill_case(GGML_TYPE_F32,  { 10, 3, 12 }, 2, 20, 8),
         fill_case(GGML_TYPE_F32,  { 7, 10, 1 },  1, 5,  4),
         fill_case(GGML_TYPE_F32,  { 3, 5, 9 },   2, 16, 9),
