@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-moe-cache.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -559,6 +560,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_ffn_down_inject,
                 il);
         cur = ffn_mix.cur;
+
+        if (moe_cache && moe_cache->wants_hidden_router(il)) {
+            // Estimate the next router input from the current post-attention
+            // residual. This side branch never feeds the model's actual FFN.
+            const auto & next = model.layers[il + 1];
+            const auto mix = build_hc_mix(res_hc, next.hc_ffn_norm, next.hc_ffn_down, next.hc_ffn_up,
+                    next.hc_ffn_inject, next.hc_ffn_down_inject, il + 1);
+            moe_cache->set_hidden_router(*this, il, build_lora_mm(next.ffn_gate_inp, mix.cur));
+        }
 
         cur = build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);

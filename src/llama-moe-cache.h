@@ -56,6 +56,10 @@ public:
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
     static bool required(const llama_model & model);
 
+    // Optional early router output for a small Qwen4 decode graph.
+    bool wants_hidden_router(int32_t il) const;
+    void set_hidden_router(const llm_graph_context & g, int32_t il, ggml_tensor * logits) const;
+
     // the experts of w in the cache, nullptr if w is not cached
     // for borrowed layers, the banks of the graph being built, nullptr if it has none
     ggml_tensor * get_experts(const ggml_tensor * w) const;
@@ -110,8 +114,8 @@ public:
     // the banks must be filled again, e.g. a graph without them used the compute buffer
     void borrow_invalidate();
 
-    // add the banks to the graph of a small ubatch (decoder: not an encoder graph)
-    void build_borrow(const llm_graph_context & g, bool decoder) const;
+    // bind borrowed banks and optional router outputs to this graph
+    void build_inputs(const llm_graph_context & g, bool decoder) const;
 
     llama_test_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
 

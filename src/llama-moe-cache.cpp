@@ -1084,6 +1084,24 @@ struct llama_moe_cache::impl {
     size_t prefetch_bytes = 0;
     size_t prefetch_saved = 0;
 
+    // Each graph owns its router outputs. Bind them again on graph reuse so
+    // the copy callback never reads outputs from a previous batch shape.
+    struct hidden_input : public llm_graph_input_i {
+        hidden_input(impl * cache) : cache(cache), logits(cache->layers.size()) {}
+        void set_input(const llama_ubatch *) override {
+            cache->active_hidden = this;
+            cache->previous_layer = cache->staged_expert = -1;
+        }
+        bool can_reuse(const llm_graph_params &) override { return true; }
+        impl * cache;
+        std::vector<ggml_tensor *> logits;
+    };
+    bool hidden = false;
+    hidden_input * build_hidden = nullptr;
+    const hidden_input * active_hidden = nullptr;
+    std::vector<float> hidden_logits;
+    size_t hidden_lookups = 0;
+
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
@@ -1286,14 +1304,19 @@ struct llama_moe_cache::impl {
         const bool in_graph = n_zero == 0 && trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
         const char * env_prefetch = getenv("LLAMA_MOE_CACHE_PREFETCH");
-        const bool request_prefetch = env_prefetch && strcmp(env_prefetch, "1") == 0;
+        hidden = env_prefetch && strcmp(env_prefetch, "hidden") == 0;
+        const bool request_prefetch = hidden || (env_prefetch && strcmp(env_prefetch, "1") == 0);
         const auto copy_dev = ggml_backend_get_device(devices.front().backend);
-        const bool can_prefetch = request_prefetch && devices.size() == 1 && n_zero == 0 &&
+        const bool can_prefetch = request_prefetch && (!hidden || model.arch == LLM_ARCH_QWEN4EXP) &&
+            devices.size() == 1 && n_zero == 0 &&
             n_expert_used == llama_moe_predictor::width &&
             strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(copy_dev)), "CUDA") == 0;
         auto eligible = [&](const group & g) {
             if (!can_prefetch || !g.host || g.ref[0]->ne[2] > llama_moe_predictor::max_experts ||
-                    std::adjacent_find(g.layers.begin(), g.layers.end(), [](int32_t a, int32_t b) { return b == a + 1; }) == g.layers.end()) {
+                    std::adjacent_find(g.layers.begin(), g.layers.end(), [&](int32_t a, int32_t b) {
+                        // The first Qwen4 transition gave mostly false positives even at large margins.
+                        return b == a + 1 && b < n_layer_main && (!hidden || a > 0);
+                    }) == g.layers.end()) {
                 return false;
             }
             const auto pinned = ggml_backend_dev_host_buffer_type(copy_dev);
@@ -1348,8 +1371,11 @@ struct llama_moe_cache::impl {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
         }
         if (transfer) {
-            predictors.resize(layers.size());
-            LLAMA_LOG_INFO("llama_moe_cache: next-layer prefetch enabled, host lookup with a CUDA copy stream\n");
+            if (!hidden) {
+                predictors.resize(layers.size());
+            }
+            LLAMA_LOG_INFO("llama_moe_cache: next-layer prefetch enabled, %s predictor, host lookup with a CUDA copy stream\n",
+                hidden ? "hidden-state" : "history");
         } else if (request_prefetch && !no_alloc) {
             LLAMA_LOG_WARN("llama_moe_cache: no eligible group for next-layer prefetch, using normal cache lookup\n");
         }
@@ -2022,19 +2048,28 @@ struct llama_moe_cache::impl {
         if (!g.prefetch || n_used != llama_moe_predictor::width || ids.empty()) {
             return;
         }
-        if (prev >= 0 && prev + 1 == il) {
+        if (!hidden && prev >= 0 && prev + 1 == il) {
             predictors[prev]->observe(previous_ids, ids);
         }
         if (il + 1 >= n_layer_main || layers[il + 1].ig != l.ig) {
             return;
         }
         previous_layer = il;
-        previous_ids = ids;
-        if (!predictors[il]) {
-            predictors[il] = std::make_unique<llama_moe_predictor>();
-        }
         const layer & next = layers[il + 1];
-        staged_expert = predictors[il]->predict(ids, g.lru.slot_map[il + 1], g.n_slots);
+        if (hidden) {
+            if (hidden_logits.empty()) {
+                return;
+            }
+            ++hidden_lookups;
+            staged_expert = llama_moe_predictor::predict_hidden(hidden_logits, g.lru.n_expert,
+                    g.lru.slot_map[il + 1], g.n_slots);
+        } else {
+            previous_ids = ids;
+            if (!predictors[il]) {
+                predictors[il] = std::make_unique<llama_moe_predictor>();
+            }
+            staged_expert = predictors[il]->predict(ids, g.lru.slot_map[il + 1], g.n_slots);
+        }
         if (staged_expert < 0) {
             return;
         }
@@ -2082,9 +2117,10 @@ struct llama_moe_cache::impl {
         // the scheduler starts a new split at the lookup because it reads a host weight, unless the lookup is the first node of its split
         // if they are selected on another backend (e.g. the loop passes of inkling2_loop), sel is the copy made by the scheduler before this callback
         const ggml_tensor * sel = lookup->src[1];
+        const ggml_tensor * scores = active_hidden ? active_hidden->logits[il] : nullptr;
         for (int i = 0; i < n_nodes; ++i) {
             const ggml_tensor * node = ggml_graph_node(graph, i);
-            if (node == sel || node == sel->view_src) {
+            if (node == sel || node == sel->view_src || node == scores) {
                 GGML_ABORT("the experts of layer %d are selected in the same split as their MoE cache lookup", il);
             }
         }
@@ -2097,6 +2133,13 @@ struct llama_moe_cache::impl {
 
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+        // Read the early router before the existing synchronization for the real expert IDs.
+        hidden_logits.clear();
+        if (scores) {
+            GGML_ASSERT(scores->ne[0] == g.lru.n_expert && scores->ne[1] == n_tokens);
+            hidden_logits.resize(ggml_nelements(scores));
+            ggml_backend_tensor_get_async(backend, scores, hidden_logits.data(), 0, ggml_nbytes(scores));
+        }
         ggml_backend_synchronize(backend);
 
         if (trace != nullptr) {
@@ -2479,6 +2522,9 @@ struct llama_moe_cache::impl {
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
         if (transfer) {
+            if (hidden) {
+                LLAMA_LOG_INFO("llama_moe_cache: hidden router lookups = %zu\n", hidden_lookups);
+            }
             LLAMA_LOG_INFO("llama_moe_cache: prefetch: issued = %zu, used = %zu, staged = %.2f MiB, demand uploads avoided = %.2f MiB\n",
                 prefetch_count, prefetch_hits, prefetch_bytes/1048576.0, prefetch_saved/1048576.0);
         }
@@ -2515,6 +2561,23 @@ bool llama_moe_cache::required(const llama_model & model) {
 
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
     return pimpl->get_experts(w);
+}
+
+bool llama_moe_cache::wants_hidden_router(int32_t il) const {
+    if (!pimpl->build_hidden || il <= 0 || il + 1 >= pimpl->n_layer_main) {
+        return false;
+    }
+    const int32_t ig = pimpl->layers[il].ig;
+    return ig >= 0 && pimpl->groups[ig].prefetch && pimpl->layers[il + 1].ig == ig;
+}
+
+void llama_moe_cache::set_hidden_router(const llm_graph_context & g, int32_t il, ggml_tensor * logits) const {
+    GGML_ASSERT(wants_hidden_router(il) && logits->type == GGML_TYPE_F32 && ggml_is_contiguous(logits));
+    g.cb(logits, "moe_hidden_logits", il);
+    ggml_set_output(logits);
+    ggml_backend_sched_set_tensor_backend(g.sched, logits, pimpl->backend(il));
+    ggml_build_forward_expand(g.gf, logits);
+    pimpl->build_hidden->logits[il] = logits;
 }
 
 void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tensor * mm, const ggml_tensor * w) const {
@@ -2727,8 +2790,15 @@ void llama_moe_cache::borrow_invalidate() {
     }
 }
 
-void llama_moe_cache::build_borrow(const llm_graph_context & g, bool decoder) const {
+void llama_moe_cache::build_inputs(const llm_graph_context & g, bool decoder) const {
     pimpl->build_borrow(g, decoder);
+    if (pimpl->hidden && pimpl->transfer) {
+        auto router = std::make_unique<impl::hidden_input>(pimpl.get());
+        const bool small = decoder && !g.cparams.training && !g.cparams.cb_eval &&
+            g.ubatch.n_tokens > 0 && g.ubatch.n_tokens <= llama_moe_predictor::max_tokens;
+        pimpl->build_hidden = small ? router.get() : nullptr;
+        g.res->add_input(std::move(router));
+    }
 }
 
 llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t dev) const {

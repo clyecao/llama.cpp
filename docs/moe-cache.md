@@ -15,11 +15,12 @@ The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU compute
 
 ## Experimental next-layer prefetch
 
-Set `LLAMA_MOE_CACHE_PREFETCH=1` to try predictive copies on a single CUDA GPU.
-For example, run the following from the repository root with a compatible model.
+On a single CUDA GPU, set `LLAMA_MOE_CACHE_PREFETCH=1` for route history or
+`LLAMA_MOE_CACHE_PREFETCH=hidden` for early routing on Qwen4Exp. For example,
+run the following from the repository root with a compatible Qwen4Exp model.
 
 ```bash
-LLAMA_MOE_CACHE_PREFETCH=1 build/bin/llama-server -m model.gguf -ngl all \
+LLAMA_MOE_CACHE_PREFETCH=hidden build/bin/llama-server -m model.gguf -ngl all \
     --load-mode none --n-cpu-moe 16 --moe-cache-mib 2048 -lv 4
 ```
 
@@ -29,16 +30,28 @@ share and a partially resident cache with room for a staging slot. Eligible grou
 use host lookup. Other groups retain the normal cache path. Borrowed banks never
 hold speculative copies.
 
-For each adjacent pair the predictor remembers the last 128 observed token routes.
-For batches of up to eight tokens it scores each match with two points per common
-expert and one more per identical rank. At 18 or more points out of 24 it can
-stage one missing expert for the next layer on a separate CUDA stream. A staging
-slot comes out of the cache budget. The router and normal eviction policy still
-select all actual experts and destination slots. An unused prediction consumes
-transfer bandwidth but cannot evict another expert.
+For microbatches of up to eight tokens, either predictor can stage one missing
+expert per eligible layer pair on a separate CUDA stream.
+
+- **History** keeps the last 128 observed token routes per pair. It awards two
+  points per common expert and one more per identical rank. The minimum score
+  is 18 out of 24.
+- **Hidden state** applies the next layer's FFN mixer and router to the current
+  post-attention residual, before the current FFN. It skips the noisy transition
+  from layer 0 to 1. For each token it compares the highest uncached logit with
+  the ninth-highest logit across all experts. The largest margin in the batch
+  must reach 0.35. These settings were calibrated on Qwen4-35B-A3B UD-IQ4_XS.
+  The scores are read back alongside the real expert IDs. Training and graphs
+  with an evaluation callback skip the extra router.
+
+The staging slot comes out of the cache budget. The real router and normal
+eviction policy still select all experts and destination slots. An unused
+prediction consumes bandwidth but cannot evict another expert.
 
 At shutdown the `llama_moe_cache: prefetch:` line reports copies issued and
-used. Add the staged bytes to the ordinary upload totals to measure host traffic.
+used. Divide used by issued for prefetch precision. For hidden mode, the
+`hidden router lookups` counter also includes evaluations that skipped a copy.
+Add the staged bytes to the ordinary upload totals to measure host traffic.
 The avoided demand uploads are already excluded from those ordinary totals.
 Compare against both the normal cache and `LLAMA_MOE_CACHE_IN_GRAPH=0` without
 prefetch to isolate the cost of host lookup.

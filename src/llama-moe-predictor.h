@@ -1,13 +1,14 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bitset>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
-// One history per pair of adjacent layers. Only the router's actual selections
-// enter the history. A prediction is a hint for a copy, never a routing decision.
+// A prediction is a hint for a copy, never a routing decision.
 class llama_moe_predictor {
 public:
     static constexpr int width = 8;
@@ -15,6 +16,46 @@ public:
     static constexpr int max_tokens = 8;
     static constexpr int min_score = 18;
 
+    static constexpr float min_margin = 0.35f; // Qwen4 router logits, before softmax
+
+    // Select one nonresident expert across the microbatch. Compare against
+    // the first excluded logit, so that token-specific offsets cancel out.
+    static int32_t predict_hidden(const std::vector<float> & logits, int32_t n_experts,
+            const int32_t * slots, int32_t n_slots) {
+        if (n_experts <= width || n_experts > max_experts || logits.size() % n_experts != 0 ||
+                logits.size() > size_t(max_tokens*n_experts)) {
+            return -1;
+        }
+        int32_t best = -1;
+        float best_margin = 0.0f;
+        std::array<float, max_experts> row;
+        for (size_t i = 0; i < logits.size(); i += n_experts) {
+            int32_t e = -1;
+            for (int32_t j = 0; j < n_experts; ++j) {
+                row[j] = logits[i + j];
+                if (!std::isfinite(row[j])) {
+                    e = -1;
+                    break;
+                }
+                if (slots[j] >= n_slots && (e < 0 || row[j] > row[e])) {
+                    e = j;
+                }
+            }
+            if (e < 0) {
+                continue;
+            }
+            std::nth_element(row.begin(), row.begin() + width, row.begin() + n_experts,
+                    [](float a, float b) { return a > b; });
+            const float margin = logits[i + e] - row[width];
+            if (std::isfinite(margin) && margin >= min_margin && margin > best_margin) {
+                best = e;
+                best_margin = margin;
+            }
+        }
+        return best;
+    }
+
+    // One history per pair of adjacent layers, populated only by actual selections.
     void observe(const std::vector<int32_t> & from, const std::vector<int32_t> & to) {
         if (from.size() != to.size() || from.size() % width != 0) {
             return;

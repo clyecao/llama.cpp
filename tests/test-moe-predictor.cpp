@@ -1,6 +1,7 @@
 #include "../src/llama-moe-predictor.h"
 
 #include <cstdio>
+#include <limits>
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -52,5 +53,45 @@ int main() {
     }
     CHECK(predict(a) == -1);
     CHECK(predict(c) == 0);
+
+    auto hidden = [&](const std::vector<float> & logits, int n_experts = 16) {
+        return llama_moe_predictor::predict_hidden(logits, n_experts, slots.data(), capacity);
+    };
+    std::vector<float> logits(16, 0.0f);
+    CHECK(hidden(logits) == -1); // tie at the selection boundary
+    logits[15] = llama_moe_predictor::min_margin - 0.01f;
+    CHECK(hidden(logits) == -1);
+    logits[15] = llama_moe_predictor::min_margin;
+    CHECK(hidden(logits) == 15);
+    for (int i = 0; i < 7; ++i) {
+        logits[i] = 2.0f;
+        slots[i] = i;
+    }
+    CHECK(hidden(logits) == 15); // eighth, after seven resident experts
+    logits[7] = 1.0f;
+    slots[7] = 7;
+    CHECK(hidden(logits) == -1); // all eight resident, never promote rank nine
+
+    slots.fill(capacity);
+    std::vector<float> batch(32, 100.0f);
+    batch[8] = 101.0f;
+    std::fill(batch.begin() + 16, batch.end(), -5.0f);
+    batch[16 + 6] = -3.0f;
+    CHECK(hidden(batch) == 6); // larger margin despite a lower absolute score
+    batch[16] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(hidden(batch) == 8); // skip only the invalid row
+    slots.fill(0);
+    CHECK(hidden(batch) == -1);
+    slots.fill(capacity);
+    CHECK(hidden({}) == -1);
+    CHECK(hidden(logits, 0) == -1);
+    CHECK(hidden(logits, 8) == -1);
+    CHECK(hidden(logits, 15) == -1);
+    CHECK(hidden(logits, 257) == -1);
+    std::vector<float> large(8*256);
+    large.back() = 1.0f;
+    CHECK(hidden(large, 256) == 255);
+    large.resize(9*256);
+    CHECK(hidden(large, 256) == -1);
     return 0;
 }
