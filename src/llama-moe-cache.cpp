@@ -1055,6 +1055,7 @@ struct llama_moe_cache::impl {
         moe_cache_lru lru;
         bool host = true; // all of its experts are in host memory, else they are read with ggml_backend_tensor_get
         int32_t n_stage = 0; // unlinked staging slots in the same bank, swapped zero-copy on hit
+        bool prefetch_src = false; // any layer in this group prefetches into a target group (stay on host lookup path)
         std::array<int32_t, llama_moe_predictor::max_prefetch> stage_slots = {};
 
         // the state of the cache on the device, for the lookups within the graph (see build_lookup and ggml_internal_cache_assign)
@@ -1393,12 +1394,8 @@ struct llama_moe_cache::impl {
             devices.size() == 1 && n_zero == 0 &&
             n_expert_used == llama_moe_predictor::width &&
             strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(copy_dev)), "CUDA") == 0;
-        auto eligible = [&](const group & g) {
-            if (!can_prefetch || !g.host || g.ref[0]->ne[2] > llama_moe_predictor::max_experts ||
-                    std::adjacent_find(g.layers.begin(), g.layers.end(), [&](int32_t a, int32_t b) {
-                        // The first Qwen4 transition gave mostly false positives even at large margins.
-                        return b == a + 1 && b < n_layer_main && (!hidden || a > 0);
-                    }) == g.layers.end()) {
+        auto group_pinned = [&](const group & g) {
+            if (!can_prefetch || !g.host || g.ref[0]->ne[2] > llama_moe_predictor::max_experts) {
                 return false;
             }
             const auto pinned = ggml_backend_dev_host_buffer_type(copy_dev);
@@ -1417,7 +1414,9 @@ struct llama_moe_cache::impl {
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
-        for (group & g : groups) {
+        std::vector<int32_t> pinned_group_of(model.layers.size(), -1);
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
             const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
@@ -1433,9 +1432,28 @@ struct llama_moe_cache::impl {
                 g.n_slots = 0;
                 continue;
             }
+            if (group_pinned(g)) {
+                for (int32_t il : g.layers) {
+                    pinned_group_of[il] = (int32_t) ig;
+                }
+            }
+        }
+        // Enable cross-group staging for mixed-quant models (e.g. Q4_K_M where Q4_K and Q6_K layers alternate):
+        // any cached group with a layer preceded by another pinned cached layer receives staging slots,
+        // and any group whose layer feeds a staged target stays on the host lookup path.
+        for (group & g : groups) {
+            if (g.n_slots == 0) {
+                continue;
+            }
+            const int32_t n_expert  = g.ref[0]->ne[2];
+            const int32_t max_slots = g.layers.size()*n_expert;
+            const bool has_pred = std::any_of(g.layers.begin(), g.layers.end(), [&](int32_t il) {
+                // The first Qwen4 transition gave mostly false positives even at large margins.
+                return il > 0 && il < n_layer_main && pinned_group_of[il - 1] >= 0 && (!hidden || il - 1 > 0);
+            });
             // Charge staging to the requested budget. Leave the MMQ guard
             // and enough ordinary slots for at least one token.
-            if (g.n_slots > n_expert_used && g.n_slots < max_slots && eligible(g)) {
+            if (g.n_slots > n_expert_used && g.n_slots < max_slots && has_pred && group_pinned(g)) {
                 if (!no_alloc && !transfer) {
                     transfer.reset(ggml_backend_dev_init(copy_dev, nullptr));
                 }
@@ -1447,6 +1465,18 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
+        }
+        for (group & g : groups) {
+            if (g.n_slots == 0) {
+                continue;
+            }
+            if (group_pinned(g)) {
+                g.prefetch_src = std::any_of(g.layers.begin(), g.layers.end(), [&](int32_t il) {
+                    return il + 1 < n_layer_main && pinned_group_of[il + 1] >= 0 &&
+                        groups[pinned_group_of[il + 1]].n_stage > 0 && (!hidden || il > 0);
+                });
+            }
+            const int32_t n_expert = g.ref[0]->ne[2];
             g.lru.init(model.layers.size(), n_expert, g.n_slots, g.n_stage);
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
@@ -1606,7 +1636,7 @@ struct llama_moe_cache::impl {
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             const group & g = groups[ig];
             // the fill within the graph reads the data of the host experts
-            if (!in_graph || g.n_stage || !g.host || g.n_slots == 0 || std::any_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
+            if (!in_graph || g.n_stage || g.prefetch_src || !g.host || g.n_slots == 0 || std::any_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
                 continue;
             }
             init_dev((int32_t) ig, no_alloc);
@@ -2139,54 +2169,62 @@ struct llama_moe_cache::impl {
         return n;
     }
 
-    // Called after the current lookup. Only predict into the same group's
-    // persistent banks. Borrowed banks may disappear between graphs.
+    // Called after the current lookup. Predict into the next layer's persistent
+    // group banks (supporting cross-group transitions in mixed-quant models).
     void prefetch_next(int32_t il, int32_t n_used, const int32_t * packed) {
         const int32_t prev = previous_layer;
         previous_layer = -1;
         staged.count = 0;
         const layer & l = layers[il];
         const group & g = groups[l.ig];
-        if (!g.n_stage || n_used != llama_moe_predictor::width || ids.empty()) {
+        if (n_used != llama_moe_predictor::width || ids.empty()) {
             return;
         }
         if (!hidden && prev >= 0 && prev + 1 == il) {
             predictors[prev]->observe(previous_ids, ids);
         }
-        if (il + 1 >= n_layer_main || layers[il + 1].ig != l.ig) {
+        if (il + 1 >= n_layer_main) {
+            return;
+        }
+        const int32_t next_ig = layers[il + 1].ig;
+        if (next_ig < 0) {
+            return;
+        }
+        const group & g_next = groups[next_ig];
+        if (!g_next.n_stage || g_next.id != g.id || (hidden && il <= 0)) {
             return;
         }
         previous_layer = il;
         const layer & next = layers[il + 1];
-        const int32_t * slots = g.lru.slot_map[il + 1];
+        const int32_t * slots = g_next.lru.slot_map[il + 1];
         if (packed) {
             ++hidden_lookups;
             ++packed_lookups;
             staged = llama_moe_predictor::from_gpu(packed, (int) ids.size(), slots,
-                    g.lru.n_expert, g.lru.empty, g.n_stage, layer_thresh[il + 1].value);
+                    g_next.lru.n_expert, g_next.lru.empty, g_next.n_stage, layer_thresh[il + 1].value);
         } else if (hidden) {
             if (hidden_logits.empty()) {
                 return;
             }
             ++hidden_lookups;
-            staged.add(llama_moe_predictor::predict_hidden(hidden_logits, g.lru.n_expert, slots, g.lru.empty), 0.0f, 1);
+            staged.add(llama_moe_predictor::predict_hidden(hidden_logits, g_next.lru.n_expert, slots, g_next.lru.empty), 0.0f, 1);
         } else {
             previous_ids = ids;
             if (!predictors[il]) {
                 predictors[il] = std::make_unique<llama_moe_predictor>();
             }
-            staged.add(predictors[il]->predict(ids, slots, g.lru.empty), 0.0f, 1);
+            staged.add(predictors[il]->predict(ids, slots, g_next.lru.empty), 0.0f, 1);
         }
-        // Write directly into the group's unlinked staging slots.
+        // Write directly into the target group's unlinked staging slots.
         // Wrong guesses never modify the slot map or the LRU.
         multi_prefetches += staged.count > 1;
         for (int k = 0; k < staged.count; ++k) {
-            const int32_t dst_slot = g.stage_slots[k];
+            const int32_t dst_slot = g_next.stage_slots[k];
             for (size_t ip = 0; ip < next.experts.size(); ++ip) {
                 const ggml_tensor * w = next.experts[ip];
                 const size_t size = w->nb[2];
                 const uint8_t * data = (const uint8_t *) w->data + staged.experts[k]*size;
-                ggml_backend_tensor_set_async(transfer.get(), g.banks[ip], data, dst_slot*size, size);
+                ggml_backend_tensor_set_async(transfer.get(), g_next.banks[ip], data, dst_slot*size, size);
                 prefetch_bytes += size;
             }
             ++prefetch_count;
@@ -2768,8 +2806,10 @@ bool llama_moe_cache::wants_hidden_router(int32_t il) const {
     if (!pimpl->build_hidden || il <= 0 || il + 1 >= pimpl->n_layer_main) {
         return false;
     }
-    const int32_t ig = pimpl->layers[il].ig;
-    return ig >= 0 && pimpl->groups[ig].n_stage && pimpl->layers[il + 1].ig == ig;
+    const int32_t ig      = pimpl->layers[il].ig;
+    const int32_t next_ig = pimpl->layers[il + 1].ig;
+    return ig >= 0 && next_ig >= 0 && pimpl->groups[next_ig].n_stage &&
+        pimpl->groups[ig].id == pimpl->groups[next_ig].id && !pimpl->groups[ig].dev.ok;
 }
 
 void llama_moe_cache::set_hidden_router(const llm_graph_context & g, int32_t il, ggml_tensor * logits) const {
